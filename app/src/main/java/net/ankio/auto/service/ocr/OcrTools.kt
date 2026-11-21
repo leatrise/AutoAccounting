@@ -7,10 +7,12 @@ import android.os.Build
 import android.provider.Settings
 import android.view.Display
 import com.google.android.accessibility.selecttospeak.SelectToSpeakService
+import com.google.android.accessibility.selecttospeak.SelectToSpeakService.OcrWindow
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import net.ankio.auto.storage.Logger
 import net.ankio.auto.utils.SystemUtils
 import java.io.File
@@ -25,39 +27,68 @@ object OcrTools {
     private val SERVICE_CLASS = SelectToSpeakService::class.java
     // ======================== 核心功能 ========================
 
-    /**
-     * 当前前台应用包名（供 OCR 规则引擎 app 参数）。
-     */
-    suspend fun getTopApp(): String? {
-        if (SelectToSpeakService.instance == null) {
-            Logger.w("[OcrTopApp] SelectToSpeakService.instance is null (accessibility not connected)")
+    internal suspend fun awaitOcrWindow(readText: Boolean, readStructure: Boolean): OcrWindow? {
+        return withTimeoutOrNull(3_000L) {
+            var connectedService: SelectToSpeakService? = null
+            var window: OcrWindow? = null
+            while (window == null) {
+                val service = SelectToSpeakService.instance
+                if (service != null) {
+                    if (service !== connectedService) {
+                        connectedService = service
+                        val shadeDismissed = service.performGlobalAction(
+                            AccessibilityService.GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE
+                        )
+                        if (shadeDismissed) delay(500)
+                    }
+                    val candidate = withContext(Dispatchers.Default) {
+                        service.collectOcrWindow(readText, readStructure)
+                    }
+                    if (SelectToSpeakService.instance === service) {
+                        window = candidate
+                    }
+                }
+                if (window == null) delay(100)
+            }
+            window
         }
-
-
-
-        return SelectToSpeakService.instance?.getTopPackage()
     }
 
-    /** 截取当前屏幕 */
-    suspend fun takeScreenshot(outFile: File): Boolean = withContext(Dispatchers.IO) {
-        val service = SelectToSpeakService.instance ?: return@withContext false
+    /** 截取屏幕，并在截图请求前后核对前台窗口。 */
+    internal suspend fun takeScreenshot(target: OcrWindow, outFile: File): Boolean {
+        val service = SelectToSpeakService.instance ?: return false
 
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return@withContext false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
+        if (!service.isOcrWindowCurrent(target)) {
+            Logger.d("[OcrTopApp] Foreground window changed before screenshot: ${target.id}")
+            return false
+        }
 
-        suspendCancellableCoroutine { cont ->
+        return suspendCancellableCoroutine { cont ->
             service.takeScreenshot(
                 Display.DEFAULT_DISPLAY,
                 service.mainExecutor,
                 object : AccessibilityService.TakeScreenshotCallback {
                     override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
-                        val bitmap =
-                            Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace)
-                        val success = bitmap?.let {
-                            val saved = saveBitmap(it, outFile)
-                            it.recycle()
-                            saved
-                        } ?: false
-                        result.hardwareBuffer.close()
+                        val buffer = result.hardwareBuffer
+                        val success = try {
+                            if (!cont.isActive || SelectToSpeakService.instance !== service ||
+                                !service.isOcrWindowCurrent(target)
+                            ) {
+                                Logger.d("[OcrTopApp] Discarding screenshot for window ${target.id}")
+                                false
+                            } else {
+                                Bitmap.wrapHardwareBuffer(buffer, result.colorSpace)?.let { bitmap ->
+                                    try {
+                                        saveBitmap(bitmap, outFile)
+                                    } finally {
+                                        bitmap.recycle()
+                                    }
+                                } ?: false
+                            }
+                        } finally {
+                            buffer.close()
+                        }
                         cont.resume(success)
                     }
 
@@ -67,12 +98,6 @@ object OcrTools {
                     }
                 })
         }
-    }
-
-    /** 读取当前页面文本（无障碍树） */
-    suspend fun collectPageText(maxDepth: Int = 50): String? = withContext(Dispatchers.Default) {
-        val service = SelectToSpeakService.instance ?: return@withContext null
-        service.collectPageText(maxDepth)
     }
 
     private fun saveBitmap(bitmap: Bitmap, file: File): Boolean = try {
@@ -115,12 +140,5 @@ object OcrTools {
         SystemUtils.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         })
-    }
-
-    suspend fun collapseStatusBar() {
-        SelectToSpeakService.instance?.performGlobalAction(
-            AccessibilityService.GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE
-        )
-        delay(500)
     }
 }

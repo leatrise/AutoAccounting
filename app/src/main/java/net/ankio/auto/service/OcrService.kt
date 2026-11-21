@@ -11,7 +11,10 @@ import android.os.VibratorManager
 import android.util.Base64
 import androidx.lifecycle.lifecycleScope
 import com.google.android.accessibility.selecttospeak.SelectToSpeakService
+import com.google.android.accessibility.selecttospeak.SelectToSpeakService.OcrWindow
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import net.ankio.auto.App
@@ -157,43 +160,45 @@ class OcrService : ICoreService() {
             return
         }
 
-        if (!OcrTools.requestPermission(allowAutoEnableAccessibility)) {
-            Logger.d("[Trigger→OCR] skip: accessibility not ready manual=$manual")
-            if (manual) ocrView.showError(
-                coreService,
-                coreService.getString(R.string.ocr_error_accessibility_not_ready)
-            )
-            ocrDoing = false
-            return
-        }
-
         ocrDoing = true
-        OcrTools.collapseStatusBar()
-        val pkg = OcrTools.getTopApp() ?: run {
-            Logger.d("[Trigger→OCR] skip: getTopApp() null (no foreground package) manual=$manual")
-            if (manual) ocrView.showError(
-                coreService,
-                coreService.getString(R.string.ocr_error_no_foreground_app)
-            )
-            ocrDoing = false
-            return
-        }
+        try {
+            if (!OcrTools.requestPermission(allowAutoEnableAccessibility)) {
+                Logger.d("[Trigger→OCR] skip: accessibility not ready manual=$manual")
+                if (manual) ocrView.showError(
+                    coreService,
+                    coreService.getString(R.string.ocr_error_accessibility_not_ready)
+                )
+                return
+            }
 
-        val packageName = when {
-            manual -> pkg
-            pkg in PrefManager.appWhiteList -> pkg
-            else -> {
+            val useVision = PrefManager.aiVisionRecognition
+            val target = OcrTools.awaitOcrWindow(
+                readText = !useVision && PrefManager.ocrAccessibilityPageData,
+                readStructure = PrefManager.ocrAccessibilityAutoTrigger,
+            )
+            if (target == null) {
+                Logger.d("[Trigger→OCR] skip: no eligible foreground window manual=$manual")
+                if (manual) ocrView.showError(
+                    coreService,
+                    coreService.getString(R.string.ocr_error_no_foreground_app)
+                )
+                return
+            }
+
+            val pkg = target.packageName
+            if (!manual && pkg !in PrefManager.appWhiteList) {
                 Logger.d(
                     "[Trigger→OCR] skip: package not in whitelist pkg=$pkg manual=$manual " +
                             "(sensor triggers only run OCR for whitelisted apps)",
                 )
-                ocrDoing = false
                 return
             }
-        }
 
-        Logger.i("[Trigger→OCR] proceed: pkg=$packageName manual=$manual")
-        executeOcrFlow(packageName, manual)
+            Logger.i("[Trigger→OCR] proceed: pkg=$pkg windowId=${target.id} manual=$manual")
+            executeOcrFlow(target, useVision, manual)
+        } finally {
+            ocrDoing = false
+        }
     }
 
     /**
@@ -203,16 +208,13 @@ class OcrService : ICoreService() {
      * 所有错误和结果均通过横幅展示，不使用 Toast。
      * @param manual 是否手动触发，手动且识别成功时弹窗询问是否记住此页面
      */
-    private fun executeOcrFlow(packageName: String, manual: Boolean = false) {
-
-        coreService.lifecycleScope.launch {
+    private suspend fun executeOcrFlow(target: OcrWindow, useVision: Boolean, manual: Boolean) =
+        coroutineScope {
             val startTime = System.currentTimeMillis()
             try {
-                val structFp = SelectToSpeakService.structFp ?: ""
                 // 1. 先在IO线程截图（视觉模式返回图片Base64，规则模式返回OCR文本）
-                val useVision = PrefManager.aiVisionRecognition
-                val data = withContext(Dispatchers.IO) { performOcrCapture(useVision) }
-                    ?: return@launch  // performOcrCapture 内部已通过横幅展示错误
+                val data = withContext(Dispatchers.IO) { performOcrCapture(target, useVision) }
+                    ?: return@coroutineScope  // performOcrCapture 内部已通过横幅展示错误
 
                 if (!useVision && !AnalysisUtils.inWhitelist(data)) {
                     Logger.d("OCR text filtered by keyword rules")
@@ -220,7 +222,7 @@ class OcrService : ICoreService() {
                         coreService,
                         coreService.getString(R.string.ocr_error_keyword_filtered)
                     )
-                    return@launch
+                    return@coroutineScope
                 }
 
                 Logger.d("OCR data length: ${data.length}")
@@ -230,7 +232,7 @@ class OcrService : ICoreService() {
 
                 // 3. 发送给JS引擎（视觉模式传图，规则模式传文本）
                 val result = withContext(Dispatchers.IO) {
-                    send2JsEngine(data, packageName, manual)
+                    send2JsEngine(data, target.packageName, manual)
                 }
 
                 val totalTime = System.currentTimeMillis() - startTime
@@ -244,19 +246,23 @@ class OcrService : ICoreService() {
                     triggerSuccessVibration()
                     ocrView.showSuccess(coreService, moneyText) {
                         if (PrefManager.ocrAccessibilityAutoTrigger) {
-                            val activityName = SelectToSpeakService.topActivity ?: ""
-                            showRememberPageDialog(structFp, packageName, activityName)
+                            showRememberPageDialog(
+                                target.structureFingerprint,
+                                target.packageName,
+                                target.activityName,
+                            )
                         }
                     }
                 } else {
                     ocrView.showError(coreService, result.msg)
                 }
 
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Logger.e("OCR flow error", e)
                 ocrView.dismiss()
             } finally {
-                ocrDoing = false
                 // 常驻后台关闭时，OCR 结束后停止无障碍服务
                 if (!PrefManager.ocrAccessibilityKeepAlive) {
                     SelectToSpeakService.instance?.disableSelf()
@@ -264,7 +270,6 @@ class OcrService : ICoreService() {
             }
         }
 
-    }
     /**
      * 展示记住页面弹窗
      * 若页面已记住或已设为不再询问，则不弹窗。
@@ -291,32 +296,28 @@ class OcrService : ICoreService() {
 
 
     /**
-     * 执行屏幕截图，可选 OCR 识别
+     * 优先使用已采集的页面文本，需要时再截图。
      *
      * 流程：截图 → 弹横幅 → 压缩 → [useVision=false 时 OCR] → 返回结果
      * @param useVision 为 true 时跳过 OCR，仅返回图片 Base64；否则返回 OCR 文本
      * @return 视觉模式返回图片 Base64，规则模式返回 OCR 文本，失败返回 null
      */
-    private suspend fun performOcrCapture(useVision: Boolean): String? {
+    private suspend fun performOcrCapture(target: OcrWindow, useVision: Boolean): String? {
         val captureStartTime = System.currentTimeMillis()
 
         // 无障碍文本优先（仅规则模式，视觉识别仍需截图）
-        if (!useVision && PrefManager.ocrAccessibilityPageData) {
-            runCatching {
-                OcrTools.collectPageText()
-            }.getOrNull()?.takeIf { it.isNotBlank() }?.let { pageText ->
-                Logger.d("Accessibility page text length: ${pageText.length}")
-                return pageText
-            }
+        if (target.pageText.isNotBlank()) {
+            Logger.d("Accessibility page text length: ${target.pageText.length}")
+            return target.pageText
         }
 
         // 截图输出路径
         val outFile = File(coreService.externalCacheDir, "screen.png")
         if (outFile.exists()) outFile.delete()
 
-        // 通过 OcrTools 执行截图（根据授权方式分别调用 Root/Shizuku/无障碍）
+        // 截图前后确认窗口仍与本次识别的目标一致。
         runCatchingExceptCancel {
-            val success = OcrTools.takeScreenshot(outFile)
+            val success = OcrTools.takeScreenshot(target, outFile)
             if (!success) throw IllegalStateException("Screenshot failed")
         }.onFailure {
             Logger.e(it.message ?: "", it)

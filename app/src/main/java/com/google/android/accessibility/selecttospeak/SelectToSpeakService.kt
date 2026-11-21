@@ -20,9 +20,7 @@ import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.Intent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
-import com.google.android.accessibility.selecttospeak.SelectToSpeakService.Companion.instance
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.withTimeout
+import android.view.accessibility.AccessibilityWindowInfo
 import net.ankio.auto.service.AnalysisUtils
 import net.ankio.auto.service.CoreService
 import net.ankio.auto.service.ocr.PageSignatureManager
@@ -63,10 +61,20 @@ class SelectToSpeakService : AccessibilityService() {
             private set
 
         var lastContentFingerprint: String? = null
-
-        var structFp: String? = null
-
     }
+
+    internal data class OcrWindow(
+        val id: Int,
+        val packageName: String,
+        val activityName: String,
+        val structureFingerprint: String,
+        val pageText: String,
+    )
+
+    private data class WindowActivity(val id: Int, val packageName: String, val className: String)
+
+    @Volatile
+    private var windowActivity: WindowActivity? = null
 
     /** 内容变化防抖：最后一次变化后 500ms 执行，保证一定会执行 */
     private val contentChangeDebounce = Debounce<Unit>(delayMs = 500) {
@@ -124,27 +132,53 @@ class SelectToSpeakService : AccessibilityService() {
         return true
     }
 
-    suspend fun getTopPackage(): String? = withTimeout(10_000L) {
-        if (topPackage.isNullOrEmpty()) {
-            Logger.d("Top package is null or empty")
-
-            while (instance == null || instance?.rootInActiveWindow == null) {
-                Logger.d("Waiting for accessibility service to be ready...")
-                delay(500)
+    private fun getOcrWindowRoot(): AccessibilityNodeInfo? {
+        // The display screenshot and the window list both use the default display.
+        val currentWindows = windows
+        try {
+            val window = currentWindows.firstOrNull { it.isActive || it.isFocused } ?: return null
+            if (!window.isFocused || window.type != AccessibilityWindowInfo.TYPE_APPLICATION) {
+                return null
             }
-            val rootNode = rootInActiveWindow
-            if (rootNode != null) {
-                val packageName = rootNode.packageName?.toString()
-                if (filterPkg(packageName)) {
-                    Logger.i("Top package from active window: $packageName")
-                    topPackage = packageName
-                    return@withTimeout packageName
-                }
-                rootNode.recycle()
-            }
-            return@withTimeout null
+            return window.root
+        } finally {
+            currentWindows.forEach { it.recycle() }
         }
-        return@withTimeout topPackage
+    }
+
+    internal fun collectOcrWindow(readText: Boolean, readStructure: Boolean): OcrWindow? {
+        val root = getOcrWindowRoot() ?: return null
+        try {
+            val pkg = root.packageName?.toString() ?: return null
+            if (pkg == packageName || !filterPkg(pkg)) return null
+
+            val activity = windowActivity?.takeIf { it.id == root.windowId && it.packageName == pkg }
+            val pageText = if (readText) {
+                runCatching { collectTextFromNodeWithWebView(root, 0, 50) }
+                    .onFailure { Logger.w("[OcrTopApp] Cannot read page text: ${it.message}") }
+                    .getOrDefault("")
+            } else {
+                ""
+            }
+            return OcrWindow(
+                id = root.windowId,
+                packageName = pkg,
+                activityName = activity?.className.orEmpty(),
+                structureFingerprint = if (readStructure) buildStructureSkeleton(root, 0, 5) else "",
+                pageText = pageText,
+            )
+        } finally {
+            root.recycle()
+        }
+    }
+
+    internal fun isOcrWindowCurrent(target: OcrWindow): Boolean {
+        val root = getOcrWindowRoot() ?: return false
+        try {
+            return root.windowId == target.id && root.packageName?.toString() == target.packageName
+        } finally {
+            root.recycle()
+        }
     }
 
     override fun onServiceConnected() {
@@ -182,6 +216,7 @@ class SelectToSpeakService : AccessibilityService() {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 topPackage = pkg
                 topActivity = event.className?.toString()?.takeIf { it.isNotBlank() }
+                windowActivity = WindowActivity(event.windowId, pkg, topActivity.orEmpty())
                 Logger.d("[OcrTopApp] cache updated: topPackage=$pkg topActivity=$topActivity")
             }
 
