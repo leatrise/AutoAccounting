@@ -28,7 +28,7 @@ class FlipOcrTriggerService : ICoreService() {
             Logger.d("[Flip→OCR] device flip, dispatching CoreService OCR intent")
             val intent = Intent(coreService, CoreService::class.java).apply {
                 putExtra("intentType", IntentType.OCR.name)
-                putExtra("manual", true)
+                putExtra("manual", false)
             }
             coreService.startService(intent)
         }.also { d ->

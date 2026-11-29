@@ -258,7 +258,7 @@ class SelectToSpeakService : AccessibilityService() {
             Logger.i("OCR auto-trigger: pkg=$pkg, activity=$activity")
             val intent = Intent(this, CoreService::class.java).apply {
                 putExtra("intentType", IntentType.OCR.name)
-                putExtra("manual", true)
+                putExtra("manual", false)
             }
             startService(intent)
         }

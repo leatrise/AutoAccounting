@@ -973,9 +973,9 @@
     <string name="page_signatures_empty">暂无已记住的页面。在账单页手动触发识别，成功后点击「记住」即可。</string>
     <string name="ignored_page_signatures_empty">暂无设置为不再询问的页面。</string>
     <string name="setting_ocr_flip_trigger">翻转手机触发当前页面识别</string>
-    <string name="setting_ocr_flip_trigger_summary">当手机从屏幕朝下翻到屏幕朝上时触发 OCR；请在白名单中配置应用以减少误触</string>
+    <string name="setting_ocr_flip_trigger_summary">仅在白名单应用中，将手机从屏幕朝下翻到朝上可触发识别</string>
     <string name="setting_ocr_back_tap_trigger">双击机身背部触发当前页面识别</string>
-    <string name="setting_ocr_back_tap_trigger_summary">依赖加速度计与陀螺仪（Columbus Tap 模型）。请在白名单中配置应用以减少误触</string>
+    <string name="setting_ocr_back_tap_trigger_summary">仅在白名单应用中，双击机身背部可触发识别。需要加速度计和陀螺仪</string>
     <string name="setting_ocr_accessibility_auto_trigger">页面切换自动触发OCR</string>
     <string name="setting_ocr_accessibility_auto_trigger_summary">OCR模式使用无障碍授权时，切换到已记住页面时自动触发识别</string>
     <string name="setting_ocr_accessibility_page_data">使用无障碍识别页面数据</string>

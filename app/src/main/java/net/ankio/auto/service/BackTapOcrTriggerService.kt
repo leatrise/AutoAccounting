@@ -37,7 +37,7 @@ class BackTapOcrTriggerService : ICoreService() {
             Logger.d("[TapBack→OCR] double tap, dispatching CoreService OCR intent")
             val intent = Intent(coreService, CoreService::class.java).apply {
                 putExtra("intentType", IntentType.OCR.name)
-                putExtra("manual", true)
+                putExtra("manual", false)
             }
             coreService.startService(intent)
         }.also { d ->

@@ -189,7 +189,7 @@ class OcrService : ICoreService() {
             if (!manual && pkg !in PrefManager.appWhiteList) {
                 Logger.d(
                     "[Trigger→OCR] skip: package not in whitelist pkg=$pkg manual=$manual " +
-                            "(sensor triggers only run OCR for whitelisted apps)",
+                            "(automatic triggers only run OCR for whitelisted apps)",
                 )
                 return
             }
@@ -245,7 +245,7 @@ class OcrService : ICoreService() {
 
                     triggerSuccessVibration()
                     ocrView.showSuccess(coreService, moneyText) {
-                        if (PrefManager.ocrAccessibilityAutoTrigger) {
+                        if (manual && PrefManager.ocrAccessibilityAutoTrigger) {
                             showRememberPageDialog(
                                 target.structureFingerprint,
                                 target.packageName,
